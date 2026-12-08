@@ -434,6 +434,156 @@ echo -e "\nFinal resolver configuration: ---"
 cat "${confpath}"
 echo -e "---\n"
 
+# Classic CWCR override, configured like the Bitnami override above.
+for classic_fragment in http locations v2 manifest redirect; do
+    : > "/etc/nginx/classic-cwcr.${classic_fragment}.conf"
+done
+if [[ "${CLASSIC_CWCR_REDIRECT:-false}" == "true" ]]; then
+    case "${CLASSIC_CWCR_HOST:-}" in
+        cw-k8s-infra-classic-us-west-09a.cwcr.io|cw-k8s-infra-classic-eu-south-03a.cwcr.io) ;;
+        *) echo "CLASSIC_CWCR_HOST must be an approved Classic CWCR registry" >&2; exit 1 ;;
+    esac
+    case " ${REGISTRIES:-} " in
+        *" registry.gitlab.com "*) ;;
+        *) echo "Classic redirect requires registry.gitlab.com in REGISTRIES" >&2; exit 1 ;;
+    esac
+    if [[ "${VERIFY_SSL:-true}" != "true" ]]; then
+        echo "Classic redirect requires VERIFY_SSL=true" >&2
+        exit 1
+    fi
+    classic_repositories="${CLASSIC_CWCR_REPOSITORIES:-}"
+    if [[ ! "${classic_repositories}" =~ [^[:space:]] ]]; then
+        echo "CLASSIC_CWCR_REPOSITORIES must list the repositories to redirect" >&2
+        exit 1
+    fi
+    read -r -a classic_repo_list <<< "${classic_repositories}"
+    : > /etc/nginx/classic-cwcr.repositories.map
+    : > /etc/nginx/classic-cwcr.scopes.map
+    for classic_repository in "${classic_repo_list[@]}"; do
+        if [[ ! "${classic_repository}" =~ ^[a-z0-9][a-z0-9._/-]*$ || "${classic_repository}" == *..* || "${classic_repository}" == *//* || "${classic_repository}" == */ ]]; then
+            echo "Invalid Classic CWCR repository: ${classic_repository}" >&2
+            exit 1
+        fi
+        classic_pattern="${classic_repository//./[.]}"
+        classic_scope_pattern="${classic_pattern//\//(/|%2f)}"
+        echo "\"~^registry[.]gitlab[.]com:/v2/${classic_pattern}/(manifests|blobs)/\" \$uri;" >> /etc/nginx/classic-cwcr.repositories.map
+        echo "\"~*^repository(:|%3a)${classic_scope_pattern}(:|%3a)pull$\" 1;" >> /etc/nginx/classic-cwcr.scopes.map
+    done
+    classic_legacy_auth='$classic_configured_or_caller_auth'
+    if [[ "${ALLOW_OWN_AUTH:-false}" == "true" || "${ALLOW_PUSH_WITH_OWN_AUTH:-false}" == "true" ]]; then
+        classic_legacy_auth='$classic_caller_override_auth'
+    fi
+    cat > /etc/nginx/classic-cwcr.http.conf <<EOD
+# Configured repository prefixes, preserving the original image paths.
+map "\$host:\$uri" \$classic_cwcr_path {
+    default "";
+    include /etc/nginx/classic-cwcr.repositories.map;
+}
+map \$http_authorization \$classic_cwcr_bearer {
+    default "";
+    "~^Bearer " \$http_authorization;
+}
+# /v2/ has no repository. Dispatch the later token request by scope.
+map \$arg_scope \$classic_cwcr_scope {
+    default 0;
+    include /etc/nginx/classic-cwcr.scopes.map;
+}
+map \$classic_cwcr_scope \$classic_token_host {
+    default gitlab.com;
+    1 ${CLASSIC_CWCR_HOST};
+}
+map \$classic_cwcr_scope \$classic_token_target {
+    default "gitlab.com/jwt/auth?service=container_registry&scope=\$arg_scope";
+    1 "${CLASSIC_CWCR_HOST}/auth/token?service=${CLASSIC_CWCR_HOST}&scope=\$arg_scope";
+}
+# Unmapped repositories retain the GitLab auth-host identity.
+map \$classic_token_host \$classic_token_configured_auth {
+    default "";
+    include /etc/nginx/docker.auth.map;
+}
+map \$classic_token_configured_auth \$classic_configured_or_caller_auth {
+    "" \$http_authorization;
+    default "Basic \$classic_token_configured_auth";
+}
+map \$http_authorization \$classic_caller_override_auth {
+    "" \$classic_configured_or_caller_auth;
+    default \$http_authorization;
+}
+map \$classic_cwcr_scope \$classic_token_auth {
+    default ${classic_legacy_auth};
+    1 "";
+}
+map "\$classic_cwcr_path:\$upstream_status" \$classic_cwcr_challenge {
+    default \$upstream_http_www_authenticate;
+    "~^.+:401\$" 'Bearer realm="https://registry.gitlab.com/classic-cwcr-auth/token",service="container_registry"';
+}
+map \$classic_cwcr_path \$classic_cwcr_cookie {
+    "" \$http_cookie;
+    default "";
+}
+map "\$classic_cwcr_path:\$upstream_http_location" \$classic_cwcr_redirect_rejected {
+    default 0;
+    "~^.+:https://[a-z0-9-]+[.]cwobject[.]com/" 0;
+    "~^.+:" 1;
+}
+map "\$classic_cwcr_path:\$request_method" \$classic_cwcr_write {
+    default 0;
+    "~^.+:(GET|HEAD)\$" 0;
+    "~^.+:" 1;
+}
+EOD
+    cat > /etc/nginx/classic-cwcr.locations.conf <<EOD
+# Image reads keep the existing manifest/blob cache and redirect locations.
+proxy_set_header Cookie \$classic_cwcr_cookie;
+if (\$classic_cwcr_write) { return 405; }
+error_page 420 = @classic_cwcr_ping;
+
+location @classic_cwcr_ping {
+    add_header Docker-Distribution-Api-Version registry/2.0 always;
+    add_header WWW-Authenticate 'Bearer realm="https://registry.gitlab.com/classic-cwcr-auth/token",service="container_registry"' always;
+    return 401;
+}
+location = /classic-cwcr-auth/token {
+    if (\$host != registry.gitlab.com) { return 404; }
+    # Containerd retries with GET; never forward password-bearing OAuth bodies.
+    if (\$request_method != GET) { return 401; }
+    proxy_pass https://\$classic_token_target;
+    proxy_set_header Host \$classic_token_host;
+    proxy_set_header Authorization \$classic_token_auth;
+    proxy_set_header Cookie "";
+    proxy_pass_request_body off;
+    proxy_set_header Content-Length "";
+    proxy_ssl_name \$classic_token_host;
+    proxy_ssl_server_name on;
+    proxy_ssl_verify on;
+    proxy_ssl_trusted_certificate /etc/ssl/certs/ca-certificates.crt;
+    proxy_ssl_verify_depth 2;
+    proxy_cache off;
+}
+
+EOD
+    # Override the destination and cache namespace in the same include as Bitnami.
+    cat >> /etc/nginx/nginx.manifest.override.conf <<EOD
+if (\$classic_cwcr_path != "") {
+    set \$targetHost "${CLASSIC_CWCR_HOST}";
+    set \$finalAuth \$classic_cwcr_bearer;
+    set \$cache_key "classic-cwcr-v1|${CLASSIC_CWCR_HOST}|\$host|\$request_method|\$uri\$is_args\$args";
+}
+EOD
+    cat > /etc/nginx/classic-cwcr.manifest.conf <<'EOD'
+proxy_hide_header WWW-Authenticate;
+add_header WWW-Authenticate $classic_cwcr_challenge always;
+EOD
+    cat > /etc/nginx/classic-cwcr.redirect.conf <<'EOD'
+if ($classic_cwcr_redirect_rejected) { return 502; }
+proxy_set_header Cookie $classic_cwcr_cookie;
+EOD
+    cat > /etc/nginx/classic-cwcr.v2.conf <<'EOD'
+if ($host = registry.gitlab.com) { return 420; }
+EOD
+fi
+# End Classic CWCR override.
+
 echo "Testing nginx config..."
 ${NGINX_BIN} -t
 

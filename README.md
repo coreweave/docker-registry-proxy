@@ -399,3 +399,52 @@ Yeah. Docker Inc should do it. So should NPM, Inc. Wonder why they don't. 😼
 - [ ] Test and make auth work with quay.io, unfortunately I don't have access to it (_hint, hint, quay_)
 - [x] Hide the mitmproxy building code under a Docker build ARG.
 - [ ] "Developer Office" proxy scenario, where many developers on a fast LAN share a proxy for bandwidth and speed savings (already works for pulls, but messes up pushes, which developers tend to use a lot)
+
+## Classic GitLab → CWCR override
+
+Configure repository overrides through environment variables, like the Bitnami
+host override. Disabled by default. Example for the eight verified Classic images
+(PCI excluded):
+
+```yaml
+- name: CLASSIC_CWCR_REDIRECT
+  value: "true"
+- name: CLASSIC_CWCR_HOST
+  value: cw-k8s-infra-classic-us-west-09a.cwcr.io
+- name: CLASSIC_CWCR_REPOSITORIES
+  value: >-
+      coreweave/multus-cni/multus-cni
+      coreweave/utility-images/admin-shell
+      coreweave/utility-images/transceiver-metrics
+      coreweave/utility-images/ipmi-fan-controller
+      coreweave/utility-images-customer-private/node-problem-detector
+      coreweave/utility-images-customer-private/gpu-thermal-exporter
+      coreweave/utility-images-customer-private/nvlink-exporter
+      coreweave/utility-images/kube-state-metrics
+```
+
+Keep `registry.gitlab.com` in the existing `REGISTRIES` setting. The alternate
+approved destination is `cw-k8s-infra-classic-eu-south-03a.cwcr.io`.
+Only exact configured repositories are redirected; paths are preserved. **Every
+tag/digest in those repositories now comes from CWCR**, so mirror all required
+versions before enabling. Missing content fails at CWCR with no GitLab fallback.
+Other repositories, including PCI, retain their GitLab routes. No pinned digest
+maps or route-generator tool are required; tag mutability follows CWCR.
+
+Nginx also handles the `/v2/` challenge and routes token requests by repository
+scope. CWCR token GETs are anonymous; caller Basic credentials, cookies and OAuth
+POST bodies are not forwarded to CWCR. Existing global method rules can return
+405 for POST; otherwise the token location returns 401 so containerd retries GET.
+Unmapped scopes retain GitLab's auth-host identity and own-auth policy. CWCR
+registry requests accept caller Bearer only; HTTPS CW Object Storage redirects
+strip Authorization/Cookie. No separate broker or startup network fetch is used.
+
+Mapped reads use the existing manifest/blob cache and redirect handlers, like the
+Bitnami override. Their keys start with `classic-cwcr-v1|<CWCR host>|`, followed by
+the source host, method, URI and query, separating them from GitLab and other CWCR
+namespaces. Blob/digest caching uses `CACHE_VALID_TIME`; tag manifests retain the
+existing `ENABLE_MANIFEST_CACHE` and tier/TTL settings. `/v2/` challenges and token
+requests remain uncached. `VERIFY_SSL=true` is required.
+No new health probe or customer image-reference change is needed. Actual Classic
+runtimes, cached old tokens and the private proxy-CONNECT base need validation
+before a separately authorized rollout.

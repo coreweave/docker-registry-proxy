@@ -149,6 +149,11 @@ ENV PROXY_CONNECT_SEND_TIMEOUT="60s"
 # Allow disabling IPV6 resolution, default to true
 ENV DISABLE_IPV6="true"
 
+# Classic GitLab repository overrides
+ENV CLASSIC_CWCR_REDIRECT="false"
+ENV CLASSIC_CWCR_HOST=""
+ENV CLASSIC_CWCR_REPOSITORIES=""
+
 # Bitnami dockerhub overrides
 ENV BITNAMI_DOCKERHUB_HOST_OVERRIDE="false"
 ENV BITNAMI_HOST=""
